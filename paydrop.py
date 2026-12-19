@@ -43,7 +43,7 @@ BOT_TOKEN = "8846510473:AAGQr4nCwN84pxpY9SU-LomEB8Qj5GbB0Uc"
 ADMIN_IDS = {8355669630}
 ADMIN_ID = next(iter(ADMIN_IDS))
 ADMIN_SECRET = "paydrop_admin_secret"
-MINI_APP_URL = "https://example.com"
+MINI_APP_URL = "https://isoqovmironshohea-coder.github.io/payDrop/"
 
 YUPAY_API_KEY = "ypk_w6yluce0AwZclMh4xuCiop0eVOwDtIgdcCCRiR9sGsGg7Xia3UILsn7q59qJRPPaQh5GsK9Fy38"
 YUPAY_BASE_URL = "https://api.yupay.uz"
