@@ -36,10 +36,12 @@ except ImportError:
 
 # ================= CONFIG =================
 BASE_DIR = Path(__file__).resolve().parent
-ASSETS_DIR = BASE_DIR / "assets"
-ASSETS_DIR.mkdir(exist_ok=True)
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR))).resolve()
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+ASSETS_DIR = DATA_DIR / "assets"
+ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
-BOT_TOKEN = "8846510473:AAGQr4nCwN84pxpY9SU-LomEB8Qj5GbB0Uc"
+BOT_TOKEN = "9252235525:AAFNvFdeMnxTht6Y33SGWtf4CcHrlns3oCc"
 ADMIN_IDS = {8355669630}
 ADMIN_ID = next(iter(ADMIN_IDS))
 ADMIN_SECRET = "paydrop_admin_secret"
@@ -67,7 +69,7 @@ if sys.platform.startswith("win"):
 DEFAULT_USD_RATE = 12900
 DEFAULT_MARKUP_PERCENT = 5.0
 DEFAULT_API_MARKUP_PERCENT = 3.0
-DB_PATH = str(BASE_DIR / "paydrop.db")
+DB_PATH = os.getenv("DB_PATH", str(DATA_DIR / "paydrop.db"))
 
 # ================= DATABASE =================
 SCHEMA = """
@@ -260,6 +262,11 @@ DEFAULT_SETTINGS = {
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as conn:
+        try:
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA synchronous=NORMAL;")
+        except Exception:
+            pass
         await conn.executescript(SCHEMA)
         for k, v in DEFAULT_SETTINGS.items():
             await conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
@@ -2469,8 +2476,14 @@ async def lifespan(_app: FastAPI):
     poll_task = asyncio.create_task(inflight_poller())
     cart_task = asyncio.create_task(_abandoned_cart_loop())
     fx_task = asyncio.create_task(_fx_auto_refresh_loop())
+    backup_task = asyncio.create_task(_auto_db_backup_loop())
     await send_admin_startup_notice()
     yield
+    try:
+        await _send_db_backup_to_admin("🛑 O'chish/yangilanish oldidan avto-backup")
+    except Exception:
+        pass
+    backup_task.cancel()
     fx_task.cancel()
     cart_task.cancel()
     poll_task.cancel()
@@ -5231,6 +5244,148 @@ async def cmd_del_admin(message: types.Message):
         return await message.answer("Misol: <code>/deladmin 123456789</code> yoki <code>/deladmin @username</code>", parse_mode="HTML")
     msg, _ = await _remove_admin_by_identifier(parts[1], message.from_user.id)
     await message.answer(msg, parse_mode="HTML")
+
+
+
+
+# =====================================================================
+# PERSISTENT DATABASE PROTECTION: AUTO-BACKUP (6H) + /backup + /restore
+# =====================================================================
+def _is_sqlite_file(path: Path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(16) == b"SQLite format 3\x00"
+    except Exception:
+        return False
+
+
+def _create_clean_db_snapshot() -> Path:
+    """Create a consistent SQLite snapshot (safe with WAL mode)."""
+    import sqlite3
+    snap = DATA_DIR / "paydrop_backup.db"
+    src = sqlite3.connect(DB_PATH)
+    dst = sqlite3.connect(str(snap))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return snap
+
+
+async def _send_db_backup_to_admin(label: str = "⏰ Avtomatik zaxira nusxa"):
+    global _LAST_BACKUP_TS
+    if not bot or not os.path.exists(DB_PATH):
+        return False
+    try:
+        snap = await asyncio.to_thread(_create_clean_db_snapshot)
+        kb = round(os.path.getsize(snap) / 1024, 1)
+        ts = datetime.now().strftime("%Y-%m-%d_%H-%M")
+        _LAST_BACKUP_TS = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        await bot.send_document(
+            ADMIN_ID,
+            FSInputFile(snap, filename=f"paydrop_backup_{ts}.db"),
+            caption=(
+                f"💾 <b>{label}</b>\n"
+                f"📦 Hajmi: <b>{kb} KB</b>\n"
+                f"📁 Joylashuv: <code>{html.escape(DB_PATH)}</code>\n\n"
+                f"<i>Boshqa hostga ko'chirsangiz, shu faylni botga <code>/restore</code> izohi bilan yuboring!</i>"
+            ),
+            parse_mode="HTML",
+        )
+        return True
+    except Exception as exc:
+        logging.warning("DB auto-backup xatosi: %s", exc)
+        return False
+
+
+async def _auto_db_backup_loop():
+    interval_sec = int(os.getenv("BACKUP_INTERVAL_HOURS", "6")) * 3600
+    await asyncio.sleep(45)
+    while True:
+        await _send_db_backup_to_admin("⏰ Rejali avto-backup (har 6 soat)")
+        await asyncio.sleep(max(1800, interval_sec))
+
+
+@dp.message(Command("backup"))
+async def cmd_manual_backup(message: types.Message):
+    if not await is_admin(message.from_user.id):
+        return
+    ok = await _send_db_backup_to_admin("📤 Qo'lda olingan backup")
+    if ok:
+        await message.answer(
+            f"✅ Zaxira nusxa yuborildi!\n📁 Baza yo'li: <code>{html.escape(DB_PATH)}</code>",
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer("❌ Backup yaratishda xato yuz berdi.")
+
+
+@dp.message(Command("dbinfo"))
+async def cmd_db_info(message: types.Message):
+    if not await is_admin(message.from_user.id):
+        return
+    size_kb = round(os.path.getsize(DB_PATH) / 1024, 1) if os.path.exists(DB_PATH) else 0.0
+    is_vol = str(DATA_DIR).startswith("/data") or bool(os.getenv("DATA_DIR"))
+    async with aiosqlite.connect(DB_PATH) as conn:
+        u = (await (await conn.execute("SELECT COUNT(*) FROM users")).fetchone())[0]
+        o = (await (await conn.execute("SELECT COUNT(*) FROM orders")).fetchone())[0]
+        d = (await (await conn.execute("SELECT COUNT(*) FROM deposits")).fetchone())[0]
+    await message.answer(
+        f"🗄 <b>Database Holati</b>\n\n"
+        f"📁 Fayl: <code>{html.escape(DB_PATH)}</code>\n"
+        f"💽 Disk turi: {'🟢 Doimiy Volume (xavfsiz!)' if is_vol else '⚠️ Vaqtinchalik disk (Railway Volume ulang!)'}\n"
+        f"📦 Hajmi: <b>{size_kb} KB</b>\n"
+        f"👥 Foydalanuvchilar: <b>{u}</b>\n"
+        f"🛒 Buyurtmalar: <b>{o}</b>\n"
+        f"💳 To'lovlar: <b>{d}</b>\n"
+        f"🕒 Oxirgi backup: <code>{_LAST_BACKUP_TS}</code>\n\n"
+        f"Buyruqlar: <code>/backup</code> · <i>tiklash uchun .db faylni <code>/restore</code> izohi bilan yuboring</i>",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(F.document)
+async def handle_db_restore_document(message: types.Message):
+    cap = (message.caption or "").strip().lower()
+    if not cap.startswith("/restore"):
+        return
+    if not await is_admin(message.from_user.id):
+        return
+    doc = message.document
+    if not doc or not (doc.file_name or "").lower().endswith((".db", ".sqlite", ".sqlite3")):
+        return await message.answer("❌ Faqat <code>.db</code> / <code>.sqlite</code> fayl yuboring!", parse_mode="HTML")
+    tmp_path = DATA_DIR / "restore_tmp.db"
+    try:
+        await bot.download(doc, destination=tmp_path)
+        if not _is_sqlite_file(tmp_path):
+            tmp_path.unlink(missing_ok=True)
+            return await message.answer("❌ Bu fayl haqiqiy SQLite database emas!")
+        # Safety backup of current DB before replacing
+        if os.path.exists(DB_PATH):
+            await asyncio.to_thread(_create_clean_db_snapshot)
+        import shutil
+        shutil.move(str(tmp_path), DB_PATH)
+        # Remove stale WAL/SHM files so restored DB opens cleanly
+        for ext in ("-wal", "-shm"):
+            p = Path(DB_PATH + ext)
+            if p.exists():
+                p.unlink(missing_ok=True)
+        await init_db()
+        await ensure_extended_db()
+        async with aiosqlite.connect(DB_PATH) as conn:
+            u = (await (await conn.execute("SELECT COUNT(*) FROM users")).fetchone())[0]
+            o = (await (await conn.execute("SELECT COUNT(*) FROM orders")).fetchone())[0]
+        await message.answer(
+            f"✅ <b>Database muvaffaqiyatli tiklandi!</b>\n\n"
+            f"👥 Foydalanuvchilar: <b>{u}</b>\n"
+            f"🛒 Buyurtmalar: <b>{o}</b>\n"
+            f"📁 Saqlandi: <code>{html.escape(DB_PATH)}</code>",
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        await message.answer(f"❌ Tiklashda xato: <code>{html.escape(str(exc)[:220])}</code>", parse_mode="HTML")
 
 
 if __name__ == "__main__":
