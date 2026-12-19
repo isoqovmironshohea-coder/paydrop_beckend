@@ -567,7 +567,22 @@ class PaymentUserbot:
     async def start_from_db(self):
         api_id, api_hash = await self._get_creds()
         if TelegramClient and api_id and api_hash:
-            s = await get_setting("userbot_session", "")
+            s = (await get_setting("userbot_session", "") or "").strip()
+            sess_file = DATA_DIR / "userbot.session.txt"
+            if not s and sess_file.exists():
+                try:
+                    s = sess_file.read_text(encoding="utf-8").strip()
+                    if s:
+                        await set_setting("userbot_session", s)
+                except Exception:
+                    pass
+            if not s and os.getenv("USERBOT_SESSION", "").strip():
+                s = os.getenv("USERBOT_SESSION", "").strip()
+                await set_setting("userbot_session", s)
+                try:
+                    (DATA_DIR / "userbot.session.txt").write_text(s, encoding="utf-8")
+                except Exception:
+                    pass
             if s:
                 try:
                     await self._launch(s)
@@ -709,6 +724,10 @@ class PaymentUserbot:
             await self.client.sign_in(password=password)
         s = self.client.session.save()
         await set_setting("userbot_session", s)
+        try:
+            (DATA_DIR / "userbot.session.txt").write_text(s, encoding="utf-8")
+        except Exception:
+            pass
         self._pending_phone = None
         self._phone_code_hash = None
         await self._launch(s)
@@ -720,12 +739,16 @@ class PaymentUserbot:
         await self.client.sign_in(password=password)
         s = self.client.session.save()
         await set_setting("userbot_session", s)
+        try:
+            (DATA_DIR / "userbot.session.txt").write_text(s, encoding="utf-8")
+        except Exception:
+            pass
         self._pending_phone = None
         self._phone_code_hash = None
         await self._launch(s)
         return "CONNECTED"
 
-    async def disconnect(self):
+    async def disconnect(self, clear_session: bool = False):
         self._authorized = False
         self._account_info = {}
         self._pending_phone = None
@@ -738,7 +761,12 @@ class PaymentUserbot:
             except Exception:
                 pass
             self.client = None
-        await set_setting("userbot_session", "")
+        if clear_session:
+            await set_setting("userbot_session", "")
+            try:
+                (DATA_DIR / "userbot.session.txt").unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 userbot = PaymentUserbot()
@@ -1597,7 +1625,7 @@ async def cb_adm_ub_logs(cb: types.CallbackQuery):
 async def cb_adm_ub_disconnect(cb: types.CallbackQuery):
     if not await is_admin(cb.from_user.id):
         return await cb.answer("Ruxsat yo'q", show_alert=True)
-    await userbot.disconnect()
+    await userbot.disconnect(clear_session=True)
     await cb.answer("Userbot uzildi! To'lov tizimi o'chirildi.", show_alert=True)
     await _send_userbot_menu(cb.message.chat.id)
 
@@ -2519,7 +2547,7 @@ async def lifespan(_app: FastAPI):
         bot_task.cancel()
         if bot:
             await bot.session.close()
-    await userbot.disconnect()
+    await userbot.disconnect(clear_session=False)
 
 
 app = FastAPI(title="PayDrop | Donate", lifespan=lifespan)
@@ -3502,7 +3530,7 @@ chk();setInterval(chk,10000);
 @app.post("/api/admin/userbot/disconnect")
 async def admin_ub_disc(x_admin_secret: str | None = Header(None), x_tg_init_data: str | None = Header(None)):
     await require_admin(x_admin_secret, x_tg_init_data)
-    await userbot.disconnect()
+    await userbot.disconnect(clear_session=True)
     return {"userbot_connected": False}
 
 
