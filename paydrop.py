@@ -893,7 +893,6 @@ async def build_welcome_markup(tg_id: int, s: dict | None = None) -> InlineKeybo
         ],
         [
             _styled_btn(s.get("btn_support_text") or "🆘 Qo'llab-quvvatlash", style="success", url=_safe_url(s.get("support_url"), "https://t.me/paydrop_support")),
-            _styled_btn(s.get("btn_api_text") or "🔌 API", callback_data="user_api_menu", style="primary"),
         ],
     ]
     if await is_admin(tg_id):
@@ -1328,6 +1327,7 @@ async def cb_adm_all_add100(cb: types.CallbackQuery):
     cur_add = int(float(await get_setting("fixed_add_uzs", "0") or 0)) + 100
     await set_setting("fixed_add_uzs", str(cur_add))
     await log_admin_action(str(cb.from_user.id), "price_all_add100", "all", f"fixed_add_uzs={cur_add}")
+    await publish_order_event("prices_updated", {"fixed_add_uzs": cur_add})
     await cb.answer(f"✅ Barcha o'yinlarga +100 so'm qo'shildi! Jami: +{cur_add:,} so'm", show_alert=True)
 
 
@@ -1338,6 +1338,7 @@ async def cb_adm_all_add1pct(cb: types.CallbackQuery):
     cur_m = round(float(await get_setting("markup_percent", "0") or 0) + 1.0, 2)
     await set_setting("markup_percent", str(cur_m))
     await log_admin_action(str(cb.from_user.id), "price_all_add1pct", "all", f"markup_percent={cur_m}")
+    await publish_order_event("prices_updated", {"markup_percent": cur_m})
     await cb.answer(f"✅ Barcha o'yinlarga +1% qo'shildi! Jami ustama: +{cur_m}%", show_alert=True)
 
 
@@ -1348,6 +1349,7 @@ async def cb_adm_all_reset(cb: types.CallbackQuery):
     await set_setting("markup_percent", "0")
     await set_setting("fixed_add_uzs", "0")
     await log_admin_action(str(cb.from_user.id), "price_all_reset", "all", "0% / 0 so'm")
+    await publish_order_event("prices_updated", {"markup_percent": 0, "fixed_add_uzs": 0})
     await cb.answer("♻️ Barcha o'yinlar asl API narxiga (0% / +0 so'm) qaytarildi!", show_alert=True)
 
 
@@ -1390,10 +1392,12 @@ async def cmd_price_all(message: types.Message):
         delta = float(arg[:-1])
         cur_m = round(float(await get_setting("markup_percent", "0") or 0) + delta, 2)
         await set_setting("markup_percent", str(cur_m))
+        await publish_order_event("prices_updated", {"markup_percent": cur_m})
         return await message.answer(f"✅ Barcha o'yinlarga <b>{delta:+}%</b> qo'llandi. Jami ustama: <b>{cur_m}%</b>", parse_mode="HTML")
     delta_uzs = int(float(arg))
     cur_add = int(float(await get_setting("fixed_add_uzs", "0") or 0)) + delta_uzs
     await set_setting("fixed_add_uzs", str(cur_add))
+    await publish_order_event("prices_updated", {"fixed_add_uzs": cur_add})
     await message.answer(f"✅ Barcha o'yinlarga <b>{delta_uzs:+,} so'm</b> qo'llandi. Jami qo'shimcha: <b>{cur_add:,} so'm</b>", parse_mode="HTML")
 
 
@@ -2201,15 +2205,12 @@ async def _send_user_api_menu(chat_id: int, tg_id: int, username: str = "", firs
 
 @dp.message(Command("api"))
 async def cmd_user_api(message: types.Message):
-    u = message.from_user
-    await _send_user_api_menu(message.chat.id, u.id, u.username or "", u.first_name or "Do'stim")
+    await message.answer("ℹ️ Foydalanuvchilar uchun API xizmati o'chirilgan.")
 
 
 @dp.callback_query(F.data == "user_api_menu")
 async def cb_user_api_menu(cb: types.CallbackQuery):
-    u = cb.from_user
-    await _send_user_api_menu(cb.message.chat.id, u.id, u.username or "", u.first_name or "Do'stim")
-    await cb.answer()
+    await cb.answer("Foydalanuvchilar uchun API o'chirilgan.", show_alert=True)
 
 
 @dp.callback_query(F.data == "user_api_regen")
@@ -2262,6 +2263,7 @@ async def cmd_rate(message: types.Message):
     if len(parts) < 2 or not parts[1].replace(".", "").isdigit():
         return await message.answer("Misol: <code>/rate 12950</code>", parse_mode="HTML")
     await set_setting("usd_rate", str(int(float(parts[1]))))
+    await publish_order_event("prices_updated", {"usd_rate": int(float(parts[1]))})
     await message.answer(f"✅ USD kursi: <b>{parts[1]} so'm</b>", parse_mode="HTML")
 
 
@@ -2273,6 +2275,7 @@ async def cmd_markup(message: types.Message):
     if len(parts) < 2:
         return await message.answer("Misol: <code>/markup 7.5</code>", parse_mode="HTML")
     await set_setting("markup_percent", str(float(parts[1].replace(",", "."))))
+    await publish_order_event("prices_updated", {"markup_percent": float(parts[1].replace(",", "."))})
     await message.answer(f"✅ Ustama: <b>{parts[1]}%</b>", parse_mode="HTML")
 
 
@@ -2414,6 +2417,8 @@ async def require_admin(x_admin_secret: str | None = Header(None), x_tg_init_dat
 
 
 async def get_active_partner(authorization: str = Header(...)) -> dict:
+    raise HTTPException(status_code=403, detail="Foydalanuvchilar uchun API o'chirilgan")
+async def _get_active_partner_disabled(authorization: str = Header(...)) -> dict:
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Bearer token kerak")
     token = authorization.removeprefix("Bearer ").strip()
@@ -3009,7 +3014,9 @@ async def api_create_order(body: OrderIn, x_tg_init_data: str = Header(...)):
 
 
 @app.post("/api/partner/register")
-async def api_partner_register(body: PartnerRegIn, x_tg_init_data: str = Header(...)):
+async def api_partner_register(body: PartnerRegIn, x_tg_init_data: str | None = Header(None)):
+    raise HTTPException(status_code=403, detail="Foydalanuvchilar uchun API o'chirilgan")
+async def _api_partner_register_disabled(body: PartnerRegIn, x_tg_init_data: str = Header(...)):
     if not body.accepted_terms:
         raise HTTPException(status_code=400, detail="Avval shartlarga rozilik bildiring")
     tg_u = verify_tg_init_data(x_tg_init_data)
@@ -5492,6 +5499,7 @@ async def cmd_smart_game_price(message: types.Message):
             await conn.execute("DELETE FROM product_overrides WHERE sku_id = ?", (sid,))
             await conn.commit()
             await log_admin_action(str(message.from_user.id), "smart_price_reset", sid, f"{bname} {sname}")
+            await publish_order_event("prices_updated", {"sku_id": sid, "reset": True})
             return await message.answer(
                 f"♻️ <b>{html.escape(bname)} — {html.escape(sname)}</b> asl API narxiga qaytdi!\n"
                 f"SKU: <code>{html.escape(sid)}</code> · ~{base_uzs:,} so'm".replace(",", " "),
@@ -5507,6 +5515,7 @@ async def cmd_smart_game_price(message: types.Message):
             )
             await conn.commit()
             await log_admin_action(str(message.from_user.id), "smart_price_pct", sid, f"{pct}% -> {new_uzs}")
+            await publish_order_event("prices_updated", {"sku_id": sid, "markup_percent": pct})
             return await message.answer(
                 f"✅ <b>{html.escape(bname)} — {html.escape(sname)}</b>\n"
                 f"SKU: <code>{html.escape(sid)}</code>\n"
@@ -5525,6 +5534,7 @@ async def cmd_smart_game_price(message: types.Message):
             )
             await conn.commit()
             await log_admin_action(str(message.from_user.id), "smart_price_delta", sid, f"{old_uzs} -> {new_uzs} ({delta:+})")
+            await publish_order_event("prices_updated", {"sku_id": sid, "price_uzs": new_uzs})
             return await message.answer(
                 f"✅ <b>{html.escape(bname)} — {html.escape(sname)}</b>\n"
                 f"SKU: <code>{html.escape(sid)}</code>\n"
@@ -5540,12 +5550,22 @@ async def cmd_smart_game_price(message: types.Message):
         )
         await conn.commit()
         await log_admin_action(str(message.from_user.id), "smart_price_fixed", sid, f"{new_uzs}")
+        await publish_order_event("prices_updated", {"sku_id": sid, "price_uzs": new_uzs})
         await message.answer(
             f"✅ <b>{html.escape(bname)} — {html.escape(sname)}</b>\n"
             f"SKU: <code>{html.escape(sid)}</code>\n"
             f"💰 Yangi narx: <b>{new_uzs:,} so'm</b>".replace(",", " "),
             parse_mode="HTML",
         )
+
+
+
+@app.middleware("http")
+async def paydrop_nocache_middleware(request: Request, call_next):
+    resp = await call_next(request)
+    if request.url.path in ("/api/catalog", "/api/config", "/api/rates", "/api/v1/convert"):
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return resp
 
 
 if __name__ == "__main__":
