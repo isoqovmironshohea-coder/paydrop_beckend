@@ -39,7 +39,7 @@ BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
 ASSETS_DIR.mkdir(exist_ok=True)
 
-BOT_TOKEN = "9252235525:AAFNvFdeMnxTht6Y33SGWtf4CcHrlns3oCc"
+BOT_TOKEN = "8846510473:AAGQr4nCwN84pxpY9SU-LomEB8Qj5GbB0Uc"
 ADMIN_IDS = {8355669630}
 ADMIN_ID = next(iter(ADMIN_IDS))
 ADMIN_SECRET = "paydrop_admin_secret"
