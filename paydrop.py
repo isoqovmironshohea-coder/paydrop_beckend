@@ -2316,12 +2316,35 @@ async def cmd_game_search(message: types.Message):
             icon_val = b["icon"]
         if icon_val:
             b["icon_url"] = icon_val
-        bname = str(b.get("name", ""))
-        if q not in bname.lower():
-            continue
+        bname = str(b.get("name") or b.get("title") or "")
+        rate = float(await get_setting("usd_rate", str(DEFAULT_USD_RATE)) or DEFAULT_USD_RATE)
+        global_m = float(await get_setting("markup_percent", "0") or 0)
+        fixed_add = int(float(await get_setting("fixed_add_uzs", "0") or 0))
         for p in b.get("products", []):
-            for s in p.get("skus", [])[:8]:
-                hits.append(f"• <b>{bname}</b> — {s.get('name', s.get('id'))}\n  ID: <code>{s.get('id')}</code> · ${s.get('price_usd', '?')}")
+            pname = str(p.get("name") or p.get("title") or "")
+            if q not in bname.lower() and q not in pname.lower():
+                continue
+            for s in p.get("skus", [])[:12]:
+                sid = str(s.get("id") or s.get("sku_id") or s.get("code") or s.get("sku") or "").strip()
+                sname = str(s.get("name") or s.get("title") or s.get("label") or s.get("denomination") or sid or "Nomsiz")
+                raw_p = s.get("price_usd")
+                if raw_p is None:
+                    raw_p = s.get("price")
+                if raw_p is None:
+                    raw_p = s.get("cost_usd")
+                if raw_p is None:
+                    raw_p = s.get("amount")
+                if raw_p is not None and str(raw_p).replace(".", "", 1).isdigit():
+                    uzs_p = math.ceil(float(raw_p) * (1.0 + global_m / 100.0) * rate / 100.0) * 100 + fixed_add
+                    p_txt = f"${float(raw_p):.2f} (~{uzs_p:,} so'm)".replace(",", " ")
+                else:
+                    p_txt = f"${raw_p}" if raw_p is not None else "?"
+                id_txt = f"<code>{html.escape(sid)}</code>" if sid else "<i>yo'q</i>"
+                hits.append(f"• <b>{html.escape(bname)}</b> — {html.escape(sname)}\n  ID: {id_txt} · {p_txt}")
+                if len(hits) >= 12:
+                    break
+            if len(hits) >= 12:
+                break
         if len(hits) >= 12:
             break
     await message.answer("🔍 <b>Topildi:</b>\n" + "\n".join(hits[:12]) if hits else f"«{q}» topilmadi.", parse_mode="HTML")
@@ -5386,6 +5409,143 @@ async def handle_db_restore_document(message: types.Message):
     except Exception as exc:
         tmp_path.unlink(missing_ok=True)
         await message.answer(f"❌ Tiklashda xato: <code>{html.escape(str(exc)[:220])}</code>", parse_mode="HTML")
+
+
+
+
+# =====================================================================
+# SMART GAME PRICE OVERRIDE: /game_pubg 60 uc +1000 | +5% | 15000 | reset
+# =====================================================================
+def _parse_smart_game_price_cmd(text: str) -> tuple[str, str, str] | None:
+    t = (text or "").strip()
+    m = re.match(r"^/game_([a-zA-Z0-9]+)(?:@\w+)?\s+(.+?)\s+([+\-]?\d+(?:[.,]\d+)?%?|reset|0)\s*$", t, re.IGNORECASE)
+    if not m:
+        return None
+    game_q = m.group(1).replace("_", " ").strip().lower()
+    pkg_q = m.group(2).strip().lower()
+    action = m.group(3).strip().lower().replace(",", ".")
+    return game_q, pkg_q, action
+
+
+@dp.message(F.text.regexp(r"^/game_[a-zA-Z0-9]+"))
+async def cmd_smart_game_price(message: types.Message):
+    if not await is_admin(message.from_user.id):
+        return
+    parsed = _parse_smart_game_price_cmd(message.text or "")
+    if not parsed:
+        return await message.answer(
+            "🎮 <b>Tezkor narx o'zgartirish (SKU ID siz):</b>\n\n"
+            "• <code>/game_pubg 60 uc +1000</code> — +1 000 so'm qo'shish\n"
+            "• <code>/game_pubg 60 uc +5%</code> — +5% ustama\n"
+            "• <code>/game_pubg 60 uc 15000</code> — aniq narx qo'yish\n"
+            "• <code>/game_pubg 60 uc reset</code> — asl API narxiga qaytarish",
+            parse_mode="HTML",
+        )
+    game_q, pkg_q, action = parsed
+    try:
+        raw = await yupay.get_catalog()
+    except Exception as exc:
+        return await message.answer(f"⚠️ YuPay katalog xatosi: <code>{html.escape(str(exc)[:180])}</code>", parse_mode="HTML")
+
+    rate = float(await get_setting("usd_rate", str(DEFAULT_USD_RATE)) or DEFAULT_USD_RATE)
+    global_m = float(await get_setting("markup_percent", "0") or 0)
+    fixed_add = int(float(await get_setting("fixed_add_uzs", "0") or 0))
+    pkg_tokens = [tok for tok in pkg_q.split() if tok]
+
+    matches = []
+    for b in raw.get("brands", []):
+        bname = str(b.get("name") or b.get("title") or "")
+        for p in b.get("products", []):
+            pname = str(p.get("name") or p.get("title") or "")
+            if game_q not in bname.lower() and game_q not in pname.lower():
+                continue
+            for s in p.get("skus", []):
+                sid = str(s.get("id") or s.get("sku_id") or s.get("code") or s.get("sku") or "").strip()
+                sname = str(s.get("name") or s.get("title") or s.get("label") or s.get("denomination") or sid or "")
+                hay = f"{sname} {pname} {bname}".lower()
+                if sid and all(tok in hay for tok in pkg_tokens):
+                    raw_p = s.get("price_usd")
+                    if raw_p is None:
+                        raw_p = s.get("price")
+                    if raw_p is None:
+                        raw_p = s.get("cost_usd")
+                    if raw_p is None:
+                        raw_p = s.get("amount")
+                    try:
+                        p_usd = float(raw_p) if raw_p is not None else 0.0
+                    except (TypeError, ValueError):
+                        p_usd = 0.0
+                    matches.append((bname, sname, sid, p_usd))
+
+    if not matches:
+        return await message.answer(
+            f"❌ <b>{html.escape(game_q)}</b> ichida «{html.escape(pkg_q)}» topilmadi.\n"
+            f"Tekshirish uchun: <code>/game {html.escape(game_q)}</code>",
+            parse_mode="HTML",
+        )
+
+    bname, sname, sid, p_usd = matches[0]
+    base_uzs = math.ceil(p_usd * (1.0 + global_m / 100.0) * rate / 100.0) * 100 + fixed_add if p_usd > 0 else 0
+
+    async with aiosqlite.connect(DB_PATH) as conn:
+        if action == "reset":
+            await conn.execute("DELETE FROM product_overrides WHERE sku_id = ?", (sid,))
+            await conn.commit()
+            await log_admin_action(str(message.from_user.id), "smart_price_reset", sid, f"{bname} {sname}")
+            return await message.answer(
+                f"♻️ <b>{html.escape(bname)} — {html.escape(sname)}</b> asl API narxiga qaytdi!\n"
+                f"SKU: <code>{html.escape(sid)}</code> · ~{base_uzs:,} so'm".replace(",", " "),
+                parse_mode="HTML",
+            )
+        if action.endswith("%"):
+            pct = float(action[:-1])
+            new_uzs = math.ceil(p_usd * (1.0 + pct / 100.0) * rate / 100.0) * 100 + fixed_add if p_usd > 0 else 0
+            await conn.execute(
+                "INSERT INTO product_overrides (sku_id, markup_percent, fixed_uzs, is_hidden) VALUES (?, ?, NULL, 0) "
+                "ON CONFLICT(sku_id) DO UPDATE SET markup_percent=excluded.markup_percent, fixed_uzs=NULL, is_hidden=0",
+                (sid, pct),
+            )
+            await conn.commit()
+            await log_admin_action(str(message.from_user.id), "smart_price_pct", sid, f"{pct}% -> {new_uzs}")
+            return await message.answer(
+                f"✅ <b>{html.escape(bname)} — {html.escape(sname)}</b>\n"
+                f"SKU: <code>{html.escape(sid)}</code>\n"
+                f"📈 Ustama: <b>+{pct}%</b> (≈ <b>{new_uzs:,} so'm</b>)".replace(",", " "),
+                parse_mode="HTML",
+            )
+        if action.startswith(("+", "-")):
+            delta = int(float(action))
+            cur_row = await (await conn.execute("SELECT fixed_uzs FROM product_overrides WHERE sku_id = ?", (sid,))).fetchone()
+            old_uzs = int(cur_row[0]) if (cur_row and cur_row[0] is not None) else base_uzs
+            new_uzs = max(0, old_uzs + delta)
+            await conn.execute(
+                "INSERT INTO product_overrides (sku_id, fixed_uzs, is_hidden) VALUES (?, ?, 0) "
+                "ON CONFLICT(sku_id) DO UPDATE SET fixed_uzs=excluded.fixed_uzs, is_hidden=0",
+                (sid, new_uzs),
+            )
+            await conn.commit()
+            await log_admin_action(str(message.from_user.id), "smart_price_delta", sid, f"{old_uzs} -> {new_uzs} ({delta:+})")
+            return await message.answer(
+                f"✅ <b>{html.escape(bname)} — {html.escape(sname)}</b>\n"
+                f"SKU: <code>{html.escape(sid)}</code>\n"
+                f"💰 Narx: {old_uzs:,} → <b>{new_uzs:,} so'm</b> ({delta:+,} so'm)".replace(",", " "),
+                parse_mode="HTML",
+            )
+        # Fixed absolute price
+        new_uzs = max(0, int(float(action)))
+        await conn.execute(
+            "INSERT INTO product_overrides (sku_id, fixed_uzs, is_hidden) VALUES (?, ?, 0) "
+            "ON CONFLICT(sku_id) DO UPDATE SET fixed_uzs=excluded.fixed_uzs, is_hidden=0",
+            (sid, new_uzs),
+        )
+        await conn.commit()
+        await log_admin_action(str(message.from_user.id), "smart_price_fixed", sid, f"{new_uzs}")
+        await message.answer(
+            f"✅ <b>{html.escape(bname)} — {html.escape(sname)}</b>\n"
+            f"SKU: <code>{html.escape(sid)}</code>\n"
+            f"💰 Yangi narx: <b>{new_uzs:,} so'm</b>".replace(",", " "),
+            parse_mode="HTML",
+        )
 
 
 if __name__ == "__main__":
