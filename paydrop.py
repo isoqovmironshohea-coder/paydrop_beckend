@@ -51,6 +51,16 @@ YUPAY_API_KEY = "ypk_w6yluce0AwZclMh4xuCiop0eVOwDtIgdcCCRiR9sGsGg7Xia3UILsn7q59q
 YUPAY_BASE_URL = "https://api.yupay.uz"
 FREECURRENCY_API_KEY = os.getenv("FREECURRENCY_API_KEY", "fca_live_91JDw0Yvg2hQ4dx6ApHAkSv2MbyWmHKj849Yuq0P").strip()
 FREECURRENCY_URL = "https://api.freecurrencyapi.com/v1/latest"
+API_NINJAS_API_KEY = os.getenv("API_NINJAS_API_KEY", "OjzkwRoYMDK5jqx7RhEbsYJn0hwQ6Cc6k8aqTsBk").strip()
+API_NINJAS_URL = "https://api.api-ninjas.com/v1/convertcurrency"
+EXCHANGERATE_API_KEY = os.getenv("EXCHANGERATE_API_KEY", "183e053290cda427c3bf33c0").strip()
+EXCHANGERATE_URL = "https://v6.exchangerate-api.com/v6/{key}/latest/USD"
+FX_PROVIDER_LIMITS = {
+    "freecurrency": 10000,
+    "apininjas": 3000,
+    "exchangerate": 1500,
+}
+FX_REFRESH_INTERVAL_SEC = 1800  # 30 min = 48 marta/kun (~1440/oy)
 
 TG_API_ID = 0
 TG_API_HASH = ""
@@ -223,6 +233,9 @@ DEFAULT_SETTINGS = {
     "yupay_api_key": YUPAY_API_KEY,
     "yupay_base_url": YUPAY_BASE_URL,
     "freecurrency_api_key": FREECURRENCY_API_KEY,
+    "api_ninjas_api_key": API_NINJAS_API_KEY,
+    "exchangerate_api_key": EXCHANGERATE_API_KEY,
+    "fx_usage_json": "",
     "fx_last_sync": "",
     "fx_enabled": "1",
     "api_markup_percent": str(DEFAULT_API_MARKUP_PERCENT),
@@ -3347,12 +3360,59 @@ async def admin_partner_act(api_id: int, body: PartnerActionIn, x_admin_secret: 
 
 
 @app.post("/api/admin/product-override")
-async def admin_override(body: OverrideIn, x_admin_secret: str | None = Header(None), x_tg_init_data: str | None = Header(None)):
-    await require_admin(x_admin_secret, x_tg_init_data)
+async def admin_override(
+    body: OverrideIn,
+    x_admin_secret: str | None = Header(None),
+    x_tg_init_data: str | None = Header(None),
+    x_paydrop_key: str | None = Header(None),
+):
+    if not await _check_bridge_key(x_paydrop_key):
+        await require_admin(x_admin_secret, x_tg_init_data)
     async with aiosqlite.connect(DB_PATH) as conn:
-        await conn.execute("INSERT INTO product_overrides (sku_id, markup_percent, fixed_uzs, is_hidden) VALUES (?, ?, ?, ?) ON CONFLICT(sku_id) DO UPDATE SET markup_percent=excluded.markup_percent, fixed_uzs=excluded.fixed_uzs, is_hidden=excluded.is_hidden", (body.sku_id, body.markup_percent, body.fixed_uzs, int(body.is_hidden)))
+        if body.fixed_uzs is None and body.markup_percent is None and not body.is_hidden:
+            await conn.execute("DELETE FROM product_overrides WHERE sku_id = ?", (body.sku_id,))
+        else:
+            await conn.execute(
+                "INSERT INTO product_overrides (sku_id, markup_percent, fixed_uzs, is_hidden) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(sku_id) DO UPDATE SET markup_percent=excluded.markup_percent, fixed_uzs=excluded.fixed_uzs, is_hidden=excluded.is_hidden",
+                (body.sku_id, body.markup_percent, body.fixed_uzs, int(body.is_hidden)),
+            )
         await conn.commit()
-    return {"ok": True}
+    await log_admin_action("mini_app_admin", "product_override", body.sku_id, f"fixed={body.fixed_uzs}, pct={body.markup_percent}, hidden={body.is_hidden}")
+    await publish_order_event("prices_updated", {"sku_id": body.sku_id, "fixed_uzs": body.fixed_uzs, "is_hidden": body.is_hidden})
+    return {"ok": True, "sku_id": body.sku_id}
+
+
+class GlobalPriceIn(BaseModel):
+    mode: str  # "add_uzs" | "add_pct" | "reset"
+    value: float = 0
+
+
+@app.post("/api/admin/global-price")
+async def admin_global_price(
+    body: GlobalPriceIn,
+    x_admin_secret: str | None = Header(None),
+    x_tg_init_data: str | None = Header(None),
+    x_paydrop_key: str | None = Header(None),
+):
+    if not await _check_bridge_key(x_paydrop_key):
+        await require_admin(x_admin_secret, x_tg_init_data)
+    if body.mode == "reset":
+        await set_setting("markup_percent", "0")
+        await set_setting("fixed_add_uzs", "0")
+    elif body.mode == "add_uzs":
+        cur_add = int(float(await get_setting("fixed_add_uzs", "0") or 0)) + int(body.value)
+        await set_setting("fixed_add_uzs", str(max(0, cur_add)))
+    elif body.mode == "add_pct":
+        cur_m = round(float(await get_setting("markup_percent", "0") or 0) + float(body.value), 2)
+        await set_setting("markup_percent", str(max(0.0, cur_m)))
+    else:
+        raise HTTPException(status_code=400, detail="mode: add_uzs | add_pct | reset")
+    m_now = float(await get_setting("markup_percent", "0") or 0)
+    add_now = int(float(await get_setting("fixed_add_uzs", "0") or 0))
+    await log_admin_action("mini_app_admin", "global_price", body.mode, f"markup={m_now}%, add={add_now}")
+    await publish_order_event("prices_updated", {"markup_percent": m_now, "fixed_add_uzs": add_now})
+    return {"ok": True, "markup_percent": m_now, "fixed_add_uzs": add_now}
 
 
 @app.post("/api/admin/promocodes")
@@ -3535,11 +3595,13 @@ async def admin_ub_disc(x_admin_secret: str | None = Header(None), x_tg_init_dat
 
 
 
-# ================= FREECURRENCY API (CACHED) =================
-_fx_cache = {"ts": 0.0, "data": {"EUR": 0.92, "RUB": 92.0, "GBP": 0.79, "KZT": 495.0, "TRY": 34.5, "base": "USD"}}
+# ================= 3-PROVIDER SMART FX ENGINE (USD -> RUB & UZS) =================
+_fx_cache = {"ts": 0.0, "data": {"RUB": 92.0, "UZS": float(DEFAULT_USD_RATE), "base": "USD"}}
 _fx_quota = {
-    "limit_month": 1000,
-    "remaining_month": None,
+    "limit_month": sum(FX_PROVIDER_LIMITS.values()),
+    "remaining_month": sum(FX_PROVIDER_LIMITS.values()),
+    "active_provider": "",
+    "providers": {},
     "limit_minute": 5,
     "remaining_minute": None,
     "x_cost": None,
@@ -3549,10 +3611,120 @@ _fx_quota = {
 }
 
 
+async def _load_fx_usage() -> dict:
+    cur_month = datetime.now().strftime("%Y-%m")
+    raw = await get_setting("fx_usage_json", "")
+    data = {}
+    if raw:
+        try:
+            data = json.loads(raw) or {}
+        except Exception:
+            data = {}
+    if data.get("month") != cur_month:
+        data = {
+            "month": cur_month,
+            "freecurrency": 0,
+            "apininjas": 0,
+            "exchangerate": 0,
+        }
+    for k in FX_PROVIDER_LIMITS:
+        data[k] = int(data.get(k, 0) or 0)
+    return data
+
+
+async def _save_fx_usage(usage: dict):
+    try:
+        await set_setting("fx_usage_json", json.dumps(usage, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+async def _get_fx_keys() -> dict:
+    return {
+        "freecurrency": (await get_setting("freecurrency_api_key", FREECURRENCY_API_KEY) or "").strip(),
+        "apininjas": (await get_setting("api_ninjas_api_key", API_NINJAS_API_KEY) or "").strip(),
+        "exchangerate": (await get_setting("exchangerate_api_key", EXCHANGERATE_API_KEY) or "").strip(),
+    }
+
+
 async def is_fx_connected() -> bool:
     enabled = (await get_setting("fx_enabled", "1") or "0") == "1"
-    fx_key = (await get_setting("freecurrency_api_key", "") or "").strip()
-    return bool(enabled and fx_key)
+    if not enabled:
+        return False
+    keys = await _get_fx_keys()
+    return any(bool(v) for v in keys.values())
+
+
+def _pick_fx_provider_order(keys: dict, usage: dict) -> list[str]:
+    """Lowest usage-ratio first, skipping providers above 95% monthly cap."""
+    candidates = []
+    for name, limit in FX_PROVIDER_LIMITS.items():
+        if not keys.get(name):
+            continue
+        used = int(usage.get(name, 0) or 0)
+        if used < int(limit * 0.95):
+            candidates.append((used / float(limit), name))
+    candidates.sort(key=lambda x: x[0])
+    return [name for _, name in candidates]
+
+
+async def _fetch_provider_rates(client: httpx.AsyncClient, name: str, key: str, usage: dict) -> tuple[float | None, float | None, int]:
+    """Returns (rub_per_usd, uzs_per_usd, http_status) for a single provider."""
+    if name == "exchangerate":
+        url = EXCHANGERATE_URL.format(key=key)
+        resp = await client.get(url)
+        st = resp.status_code
+        if st == 200:
+            usage["exchangerate"] = int(usage.get("exchangerate", 0)) + 1
+            rates = (resp.json() or {}).get("conversion_rates") or {}
+            rub = float(rates["RUB"]) if rates.get("RUB") else None
+            uzs = float(rates["UZS"]) if rates.get("UZS") else None
+            return rub, uzs, st
+        return None, None, st
+
+    if name == "apininjas":
+        rub = uzs = None
+        st = 0
+        r_uzs = await client.get(API_NINJAS_URL, params={"have": "USD", "want": "UZS", "amount": 1}, headers={"X-Api-Key": key})
+        st = r_uzs.status_code
+        if st == 200:
+            usage["apininjas"] = int(usage.get("apininjas", 0)) + 1
+            val = (r_uzs.json() or {}).get("new_amount")
+            if val:
+                uzs = float(val)
+        r_rub = await client.get(API_NINJAS_URL, params={"have": "USD", "want": "RUB", "amount": 1}, headers={"X-Api-Key": key})
+        if r_rub.status_code == 200:
+            usage["apininjas"] = int(usage.get("apininjas", 0)) + 1
+            val = (r_rub.json() or {}).get("new_amount")
+            if val:
+                rub = float(val)
+            st = 200
+        return rub, uzs, st
+
+    if name == "freecurrency":
+        resp = await client.get(FREECURRENCY_URL, params={"currencies": "RUB"}, headers={"apikey": key})
+        st = resp.status_code
+        rub = uzs = None
+        if st == 200:
+            usage["freecurrency"] = int(usage.get("freecurrency", 0)) + 1
+            lim_hdr = resp.headers.get("x-ratelimit-limit-quota-month")
+            if lim_hdr and str(lim_hdr).strip().isdigit():
+                FX_PROVIDER_LIMITS["freecurrency"] = max(100, int(lim_hdr))
+            payload = (resp.json() or {}).get("data") or {}
+            if payload.get("RUB"):
+                rub = float(payload["RUB"])
+        # Official CBU Uzbekistan fallback for UZS (free, no quota)
+        try:
+            cbu = await client.get("https://cbu.uz/uz/arkhiv-kursov-valyut/json/USD/")
+            if cbu.status_code == 200:
+                cbu_data = cbu.json()
+                if isinstance(cbu_data, list) and cbu_data and cbu_data[0].get("Rate"):
+                    uzs = float(cbu_data[0]["Rate"])
+        except Exception:
+            pass
+        return rub, uzs, st
+
+    return None, None, 0
 
 
 async def fetch_fx_rates(force: bool = False) -> dict:
@@ -3560,62 +3732,77 @@ async def fetch_fx_rates(force: bool = False) -> dict:
     if not await is_fx_connected():
         return {"base": "USD", "disabled": True, "fx_connected": False, "currency_mode": "USD"}
     now = time.time()
-    if not force and (now - _fx_cache["ts"] < 600) and _fx_cache["ts"] > 0:
+    if not force and (now - _fx_cache["ts"] < FX_REFRESH_INTERVAL_SEC) and _fx_cache["ts"] > 0:
         return {**_fx_cache["data"], "cached": True, "fx_connected": True, "currency_mode": "UZS"}
-    fx_key = (await get_setting("freecurrency_api_key", "") or "").strip()
+
+    keys = await _get_fx_keys()
+    usage = await _load_fx_usage()
+    order = _pick_fx_provider_order(keys, usage)
+    rub_val = _fx_cache["data"].get("RUB")
+    uzs_val = float(await get_setting("usd_rate", str(DEFAULT_USD_RATE)) or DEFAULT_USD_RATE)
     updated = False
+    active = ""
+    last_status = None
+
     try:
         async with httpx.AsyncClient(timeout=12.0) as client:
-            # Per FreecurrencyAPI docs: send API key in HTTP Header `apikey` (never query param)
-            resp = await client.get(FREECURRENCY_URL, headers={"apikey": fx_key})
-            _fx_quota["last_status"] = resp.status_code
-            # Per docs: only successful calls count against quota; record rate-limit headers on 200
-            if resp.status_code == 200 and resp.headers:
-                for h_key, q_key in [
-                    ("x-ratelimit-limit-quota-month", "limit_month"),
-                    ("x-ratelimit-remaining-quota-month", "remaining_month"),
-                    ("x-ratelimit-limit-quota-minute", "limit_minute"),
-                    ("x-ratelimit-remaining-quota-minute", "remaining_minute"),
-                    ("x-cost", "x_cost"),
-                    ("x-execution-time", "execution_time_ms"),
-                ]:
-                    hv = resp.headers.get(h_key)
-                    if hv is not None and str(hv).strip() != "":
-                        try:
-                            _fx_quota[q_key] = float(hv) if "." in str(hv) else int(hv)
-                        except ValueError:
-                            _fx_quota[q_key] = str(hv)
-                payload = resp.json().get("data", {})
-                if payload:
-                    _fx_cache["ts"] = now
-                    _fx_cache["data"] = {**payload, "base": "USD"}
-                    _fx_quota["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    updated = True
-            # Refresh official USD -> UZS from Central Bank of Uzbekistan when FX API is connected
-            cbu = await client.get("https://cbu.uz/uz/arkhiv-kursov-valyut/json/USD/")
-            if cbu.status_code == 200:
-                cbu_data = cbu.json()
-                if isinstance(cbu_data, list) and cbu_data and cbu_data[0].get("Rate"):
-                    uzs_rate = int(round(float(cbu_data[0]["Rate"])))
-                    if 8000 <= uzs_rate <= 30000:
-                        await set_setting("usd_rate", str(uzs_rate))
+            for pname in order:
+                try:
+                    rub, uzs, st = await _fetch_provider_rates(client, pname, keys[pname], usage)
+                    last_status = st
+                    if rub and 10 <= rub <= 500:
+                        rub_val = round(rub, 2)
                         updated = True
+                        active = pname
+                    if uzs and 8000 <= uzs <= 30000:
+                        uzs_val = round(uzs, 0)
+                        await set_setting("usd_rate", str(int(uzs_val)))
+                        updated = True
+                        active = pname
+                    if updated and rub and uzs:
+                        break
+                except Exception:
+                    continue
     except Exception:
         pass
+
+    await _save_fx_usage(usage)
+    total_limit = sum(FX_PROVIDER_LIMITS.values())
+    total_used = sum(int(usage.get(k, 0)) for k in FX_PROVIDER_LIMITS)
+    _fx_quota.update({
+        "limit_month": total_limit,
+        "remaining_month": max(0, total_limit - total_used),
+        "active_provider": active or _fx_quota.get("active_provider", ""),
+        "last_status": last_status,
+        "providers": {
+            k: {
+                "used": int(usage.get(k, 0)),
+                "limit": FX_PROVIDER_LIMITS[k],
+                "remaining": max(0, FX_PROVIDER_LIMITS[k] - int(usage.get(k, 0))),
+                "connected": bool(keys.get(k)),
+            }
+            for k in FX_PROVIDER_LIMITS
+        },
+    })
+
     if updated:
-        await set_setting("fx_last_sync", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        return {**_fx_cache["data"], "cached": False, "fx_connected": True, "currency_mode": "UZS"}
+        ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _fx_cache["ts"] = now
+        _fx_cache["data"] = {"base": "USD", "RUB": float(rub_val), "UZS": float(uzs_val)}
+        _fx_quota["last_sync"] = ts_str
+        await set_setting("fx_last_sync", ts_str)
+        return {**_fx_cache["data"], "cached": False, "provider": active, "fx_connected": True, "currency_mode": "UZS"}
     return {**_fx_cache["data"], "cached": True, "fallback": True, "fx_connected": True, "currency_mode": "UZS"}
 
 
 async def _fx_auto_refresh_loop():
-    """Refresh live FX rates every 10 minutes automatically."""
+    """Refresh USD -> RUB & UZS automatically every 30 minutes (48 times/day)."""
     while True:
         try:
             await fetch_fx_rates(force=True)
         except Exception:
             pass
-        await asyncio.sleep(600)
+        await asyncio.sleep(FX_REFRESH_INTERVAL_SEC)
 
 
 @app.get("/api/rates")
@@ -4690,16 +4877,25 @@ async def cmd_fx_status(message: types.Message):
 async def send_fx_status_msg(chat_id: int):
     fx_ok = await is_fx_connected()
     rate = int(float(await get_setting("usd_rate", str(DEFAULT_USD_RATE))))
+    rub = float(_fx_cache["data"].get("RUB") or 92.0)
     q = _fx_quota
-    mode_txt = "UZS (USD → UZS faol)" if fx_ok else "USD (FX API o'chiq — hammasi dollarda)"
+    provs = q.get("providers") or {}
+    prov_lines = []
+    for label, key in [("FreecurrencyAPI", "freecurrency"), ("API Ninjas", "apininjas"), ("ExchangeRate-API", "exchangerate")]:
+        info = provs.get(key) or {}
+        st_icon = "🟢" if info.get("connected") else "⚪"
+        prov_lines.append(f"  {st_icon} {label}: <code>{info.get('used', 0)}/{info.get('limit', FX_PROVIDER_LIMITS[key])}</code>")
+    prov_txt = "\n".join(prov_lines)
+    mode_txt = "UZS & RUB (USD asosiy)" if fx_ok else "USD (FX API o'chiq — hammasi dollarda)"
     txt = (
-        f"💱 <b>FreecurrencyAPI & Valyuta Holati</b>\n\n"
+        f"💱 <b>3-API Smart Valyuta Holati</b>\n\n"
         f"📡 Holat: {'🟢 Ulangan' if fx_ok else '🔴 O‘chiq (USD rejimi)'}\n"
-        f"🌐 Ilova rejimi: <b>{mode_txt}</b>\n"
-        f"💵 Kurs: <b>1 USD = {rate:,} so'm</b>\n"
-        f"📊 Oylik kvota: <code>{q.get('remaining_month')}/{q.get('limit_month')}</code>\n"
-        f"⚡ Daqiqalik kvota: <code>{q.get('remaining_minute')}/{q.get('limit_minute')}</code>\n"
-        f"🧾 X-Cost: <code>{q.get('x_cost')}</code> · Vaqt: <code>{q.get('execution_time_ms')} ms</code>\n"
+        f"🌐 Rejim: <b>{mode_txt}</b>\n"
+        f"💵 1 USD = <b>{rate:,} so'm</b> · <b>{rub:.2f} ₽</b>\n"
+        f"🔄 Yangilanish: har <b>30 daqiqa</b> (kuniga ~48 marta)\n"
+        f"🎯 Faol provayder: <code>{q.get('active_provider') or 'auto'}</code>\n"
+        f"📊 Oylik umumiy kvota: <code>{q.get('remaining_month')}/{q.get('limit_month')}</code>\n"
+        f"{prov_txt}\n"
         f"🕒 Oxirgi yangilanish: <code>{q.get('last_sync') or '—'}</code>\n\n"
         f"Buyruqlar: <code>/fx_on</code> · <code>/fx_off</code> · <code>/set_fx_key KEY</code> · <code>/fx_clear_key</code> · <code>/clear_cache</code>"
     )
